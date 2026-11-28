@@ -199,6 +199,8 @@ dialog .row label{flex:1}
 .pobs-b{flex:1;padding:3px 6px;font-size:12px;line-height:1.35;white-space:normal;word-break:break-word}
 #obsDlg{width:min(460px,92vw)}#obsDlg textarea{width:100%;box-sizing:border-box;font:inherit;font-size:14px;color:var(--ink);resize:vertical}
 .warnc{color:#c55a11;font-weight:600}
+#view-learn .tag{font-size:11px;background:#ffe699;border-radius:3px;padding:0 4px;margin-left:4px}
+#view-learn table td{vertical-align:middle}
 .pph{border-collapse:collapse;width:9%;font-size:10.5px}
 .pph th,.pph td{border:1px solid #777;text-align:center;padding:0 3px;height:13px;line-height:1.15;font-style:italic;font-weight:700}
 .pph th{font-size:10.5px}.pph td{font-style:normal}
@@ -230,6 +232,7 @@ dialog .row label{flex:1}
   <nav>
     <button data-act="view" data-v="day">Day</button>
     <button data-act="view" data-v="setup">Setup</button>
+    <button data-act="view" data-v="learn">Learning</button>
     <button data-act="view" data-v="sync">Sync &amp; backup</button>
   </nav>
   <span id="badge" class="badge">Local only</span>
@@ -238,6 +241,7 @@ dialog .row label{flex:1}
 <main>
   <section id="view-day"></section>
   <section id="view-setup" hidden></section>
+  <section id="view-learn" hidden></section>
   <section id="view-sync" hidden></section>
 </main>
 
@@ -1824,8 +1828,8 @@ function render() {
 }
 function renderInner() {
   document.querySelectorAll('nav button').forEach(b => b.classList.toggle('active', b.dataset.v === view));
-  ['day','setup','sync'].forEach(v => $('#view-' + v).hidden = v !== view);
-  if (view === 'day') renderDay(); else if (view === 'setup') renderSetup(); else renderSync();
+  ['day','setup','learn','sync'].forEach(v => $('#view-' + v).hidden = v !== view);
+  if (view === 'day') renderDay(); else if (view === 'setup') renderSetup(); else if (view === 'learn') renderLearn(); else renderSync();
   renderBadge();
 }
 
@@ -2472,14 +2476,21 @@ document.addEventListener('click', e => {
     case 'gen':
       if (!day.working.length) { alert("Tick who's in today first."); return; }
       if (day.shifts.some(s => !s.manual) && !confirm(day.shifts.some(s => s.manual) ? 'Replace the generated schedule for this day? Your hand-made shifts are kept.' : 'Replace the current schedule for this day?')) return;
-      try { day.shifts = generate(curDate, day); placeBreaks(curDate, day); coverBreaks(curDate, day);
+      try { learnArchive(day);
+        day.shifts = generate(curDate, day); placeBreaks(curDate, day); coverBreaks(curDate, day);
         for (let i = 0; i < 3 && fillWithBackups(curDate, day, day.shifts, computeCover(day)); i++) { placeBreaks(curDate, day); coverBreaks(curDate, day); }
         if (pairFifties(curDate, day)) { placeBreaks(curDate, day); coverBreaks(curDate, day); pairFifties(curDate, day); }
-        mergePieces(day.shifts); }
+        mergePieces(day.shifts); learnSnapshot(curDate, day); }
       catch (err) { console.error(err); alert('Sorry, the schedule could not be generated: ' + err.message + '\n\nPlease download a backup (Sync & backup) and send it to get this fixed.'); return; }
       break;
     case 'dview': ui.dview = b.dataset.v; try { localStorage.setItem('staffsched.dview', ui.dview); } catch (e) {} render(); return;
     case 'add-shift': openShift(null, b.dataset.sp); return;
+    case 'learn-mark': { const L = (C.learn ||= {}), M = (L.marks ||= {}), k = b.dataset.k; M[k] = M[k] === b.dataset.v ? undefined : b.dataset.v; if (!M[k]) delete M[k]; saveConfig(); render(); return; }
+    case 'learn-export': {
+      const data = {exported: new Date().toISOString(), marks: (C.learn || {}).marks || {}, days: learnDays().map(d => ({date: d.date, pax: d.pax, weekday: WDL[d.wd], changes: d.changes.map(c => ({...c, text: learnChangeText(c)}))})),
+        patterns: learnPatterns().map(p => ({text: p.text, days: p.n, of: p.base, mark: ((C.learn || {}).marks || {})[p.key] || null}))};
+      const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], {type: 'application/json'})); a.download = 'scheduler-learning-' + todayStr() + '.json'; a.click(); return; }
+    case 'learn-clear': if (confirm('Clear the learning history on this device? Your schedules stay; only the record of what you changed is deleted.')) { Object.keys(state.days).forEach(k => { delete state.days[k].genSnap; delete state.days[k].learnLog; saveDay(k); }); render(); } return;
     case 'brush': ui.brush = ui.brush === b.dataset.v ? null : b.dataset.v; render(); return;
     case 'breaks-auto': delete day.manualBreaks; placeBreaks(curDate, day); coverBreaks(curDate, day); saveDay(curDate); render(); return;
     case 'cell': {
@@ -2648,6 +2659,120 @@ $('#importFile').addEventListener('change', async e => {
   } catch (err) { alert('That file is not a scheduler backup.'); }
   e.target.value = '';
 });
+
+/* ============ Learning from your changes (recording only — nothing is applied yet) ============
+   Each Generate saves what the program made (day.genSnap). What you change afterwards — people moved, added or
+   removed, breaks moved, more or fewer people somewhere — is compared with it. Before the next Generate on that
+   day, those changes are kept in day.learnLog. The Learning tab shows changes that keep coming back. */
+const PAX_BANDS = [[0, 500, 'under 500 passengers'], [500, 900, '500–899 passengers'], [900, 1e9, '900+ passengers']];
+const paxBand = pax => (PAX_BANDS.find(([a, b]) => (+pax || 0) >= a && (+pax || 0) < b) || PAX_BANDS[0])[2];
+function learnSnapshot(date, day) {
+  day.genSnap = {at: Date.now(), pax: +day.pax || 0, shifts: day.shifts.map(s => [s.emp, s.sp, s.start, s.end]), breaks: (day.breaks || []).map(b => [b.emp, b.slot, b.len])};
+}
+function learnArchive(day) {
+  if (!day.genSnap) return;
+  const ch = learnDiff(day.genSnap, day);
+  if (ch.length) (day.learnLog ||= []).push({at: day.genSnap.at, pax: day.genSnap.pax, changes: ch});
+}
+// What changed between the generated schedule and the schedule as it is now.
+function learnDiff(snap, day) {
+  const out = [], gen = {}, fin = {}, gb = {}, fb = {};
+  const put = (o, emp, sp, a, b) => { const r = (o[emp] ||= new Array(SLOTS).fill(null)); for (let k = a; k < b; k++) r[k] = sp; };
+  snap.shifts.forEach(([e, sp, a, b]) => put(gen, e, sp, a, b)); day.shifts.forEach(s => put(fin, s.emp, s.sp, s.start, s.end));
+  snap.breaks.forEach(([e, k, l]) => { for (let i = 0; i < l; i++) (gb[e] ||= new Set()).add(k + i); });
+  (day.breaks || []).forEach(b => { for (let i = 0; i < b.len; i++) (fb[b.emp] ||= new Set()).add(b.slot + i); });
+  new Set([...Object.keys(gen), ...Object.keys(fin)]).forEach(emp => {
+    const g = gen[emp] || new Array(SLOTS).fill(null), f = fin[emp] || new Array(SLOTS).fill(null);
+    for (let k = 0; k < SLOTS;) {
+      if (g[k] === f[k]) { k++; continue; }
+      let e = k; while (e < SLOTS && g[e] === g[k] && f[e] === f[k]) e++;
+      out.push({type: !g[k] ? 'add' : !f[k] ? 'remove' : 'move', emp, from: g[k], to: f[k], a: k, b: e}); k = e;
+    }
+    // breaks, per crew meal (a break belongs to the nearest meal time, even if it's outside it):
+    // where it started in the generated schedule and where it is now
+    const meals = (R().meals || []).map(m => [m, toSlot(m.from), endSlot(m.to)]);
+    const starts = set => { const st = {}; if (!set) return st; [...set].sort((x, y) => x - y).forEach(k => { if (set.has(k - 1)) return;
+      let best = null; meals.forEach(([m, w0, w1]) => { const dist = k < w0 ? w0 - k : k >= w1 ? k - w1 + 1 : 0; if (!best || dist < best[1]) best = [m.label, dist]; });
+      if (best && st[best[0]] === undefined) st[best[0]] = k; }); return st; };
+    const sg = starts(gb[emp]), sf = starts(fb[emp]);
+    meals.forEach(([m]) => {
+      const a = sg[m.label] ?? null, b = sf[m.label] ?? null;
+      if (a !== b && (a !== null || b !== null) && f.some(Boolean)) out.push({type: 'break', emp, meal: m.label, from: a, to: b});
+    });
+  });
+  // more / fewer people at a place, per 2-hour band
+  cfg().salesPoints.forEach(sp => {
+    for (let k = 0; k < SLOTS; k += 4) {
+      let dg = 0, df = 0; for (let j = k; j < k + 4; j++) { Object.values(gen).forEach(r => { if (r[j] === sp.id) dg++; }); Object.values(fin).forEach(r => { if (r[j] === sp.id) df++; }); }
+      const d = Math.round((df - dg) / 4); if (d) out.push({type: 'staff', sp: sp.id, a: k, b: k + 4, delta: d});
+    }
+  });
+  return out;
+}
+const empName = id => (empById(id) || {}).name || '(removed employee)';
+const spName = id => (spById(id) || {}).name || id;
+function learnChangeText(c) {
+  const t = (a, b) => `${slotTime(a)}–${b >= SLOTS ? '05:00' : slotTime(b)}`;
+  if (c.type === 'move') return `${empName(c.emp)}: ${spName(c.from)} → ${spName(c.to)} ${t(c.a, c.b)}`;
+  if (c.type === 'add') return `${empName(c.emp)}: added at ${spName(c.to)} ${t(c.a, c.b)}`;
+  if (c.type === 'remove') return `${empName(c.emp)}: taken off ${spName(c.from)} ${t(c.a, c.b)}`;
+  if (c.type === 'break') return `${empName(c.emp)}: ${c.meal.toLowerCase()} break ${c.from === null ? 'none' : slotTime(c.from)} → ${c.to === null ? 'none' : slotTime(c.to)}`;
+  return `${spName(c.sp)} ${t(c.a, c.b)}: ${c.delta > 0 ? '+' + c.delta : c.delta} ${Math.abs(c.delta) === 1 ? 'person' : 'people'}`;
+}
+// All recorded days: [{date, pax, wd, changes, worked: Set of emp ids in the generated schedule}]
+function learnDays() {
+  return Object.keys(state.days).sort().map(date => {
+    const d = state.days[date]; if (!d.genSnap && !(d.learnLog || []).length) return null;
+    const changes = [...(d.learnLog || []).flatMap(l => l.changes), ...(d.genSnap ? learnDiff(d.genSnap, d) : [])];
+    const worked = new Set([...(d.genSnap ? d.genSnap.shifts.map(x => x[0]) : []), ...(d.learnLog || []).flatMap(l => l.changes.map(c => c.emp).filter(Boolean))]);
+    return {date, pax: d.genSnap ? d.genSnap.pax : (+d.pax || 0), wd: wdIndex(date), changes, worked};
+  }).filter(Boolean);
+}
+// Patterns: the same kind of change on several different days.
+function learnPatterns() {
+  const days = learnDays(), P = new Map();
+  const add = (key, text, day, of) => { const p = P.get(key) || {key, text, days: new Set(), of}; p.days.add(day.date); P.set(key, p); };
+  days.forEach(d => d.changes.forEach(c => {
+    const wd = WDL[d.wd] + 's';
+    if (c.type === 'move' || c.type === 'add') {
+      add(`to|${c.emp}|${c.to}`, `${empName(c.emp)} is put in ${spName(c.to)}${c.type === 'move' ? ` instead of ${spName(c.from)}` : ''}`, d, {emp: c.emp});
+      add(`to|${c.emp}|${c.to}|${d.wd}`, `${empName(c.emp)} is put in ${spName(c.to)} on ${wd}`, d, {emp: c.emp, wd: d.wd});
+    }
+    if (c.type === 'move' || c.type === 'remove') add(`from|${c.emp}|${c.from}`, `${empName(c.emp)} is taken out of ${spName(c.from)}`, d, {emp: c.emp});
+    if (c.type === 'break' && c.to !== null) add(`brk|${c.emp}|${c.meal}|${c.to}`, `${empName(c.emp)}'s ${c.meal.toLowerCase()} break is moved to ${slotTime(c.to)}`, d, {emp: c.emp});
+    if (c.type === 'staff') add(`staff|${c.sp}|${c.a}|${Math.sign(c.delta)}|${paxBand(d.pax)}`, `${spName(c.sp)} ${slotTime(c.a)}–${slotTime(c.b)}: ${c.delta > 0 ? 'one more person' : 'one person fewer'} (${paxBand(d.pax)})`, d, {pax: paxBand(d.pax)});
+  }));
+  const out = [...P.values()].map(p => {
+    const base = days.filter(d => (!p.of.emp || d.worked.has(p.of.emp)) && (p.of.wd === undefined || d.wd === p.of.wd) && (!p.of.pax || paxBand(d.pax) === p.of.pax)).length;
+    return {...p, n: p.days.size, base: Math.max(base, p.days.size)};
+  }).filter(p => p.n >= 2);
+  // a weekday pattern is only worth showing when it explains the change better than the general one
+  const byKey = new Map(out.map(p => [p.key, p])), same = (x, y) => x.days.size === y.days.size && [...x.days].every(d => y.days.has(d));
+  return out.filter(p => {
+    // "taken out of X" adds nothing when the same days already show "put in Y instead of X"
+    if (p.key.startsWith('from|')) { const emp = p.key.split('|')[1]; if (out.some(q => q.key.startsWith('to|' + emp + '|') && q.key.split('|').length === 3 && same(p, q))) return false; } const parts = p.key.split('|'); if (p.key.startsWith('to|') && parts.length === 4) { const g = byKey.get(parts.slice(0, 3).join('|')); return !g || p.n / p.base > g.n / g.base + 0.2; } return true; })
+    .sort((a, b) => b.n - a.n || b.n / b.base - a.n / a.base);
+}
+function renderLearn() {
+  const days = learnDays(), pats = learnPatterns(), marks = (cfg().learn || {}).marks || {};
+  const withChanges = days.filter(d => d.changes.length);
+  const strong = p => p.n >= 3 && p.n / p.base >= 0.5;
+  const row = p => `<tr class="${marks[p.key] === 'ignore' ? 'muted' : ''}"><td>${esc(p.text)}${strong(p) ? ' <span class="tag">often</span>' : ''}</td><td style="white-space:nowrap">${p.n} of ${p.base} days</td>
+    <td style="white-space:nowrap"><button class="${marks[p.key] === 'agree' ? 'primary' : ''}" data-act="learn-mark" data-k="${esc(p.key)}" data-v="agree">Agree</button> <button class="${marks[p.key] === 'ignore' ? 'primary' : ''}" data-act="learn-mark" data-k="${esc(p.key)}" data-v="ignore">Ignore</button></td></tr>`;
+  const shown = pats.filter(p => marks[p.key] !== 'ignore'), hidden = pats.filter(p => marks[p.key] === 'ignore');
+  $('#view-learn').innerHTML = `
+    <div class="card" style="max-width:900px"><h3>Learning from your changes <span class="muted">recording only</span></h3>
+      <p class="help" style="margin-top:0">Every time you press <b>Generate</b>, the schedule the program made is saved. What you change afterwards — people moved, added or taken off, breaks moved, more or fewer people somewhere — is compared with it. Changes that keep coming back on different days show up below. For now nothing is applied automatically: mark the ones you agree with, and later they can be turned into preferences or rules.</p>
+      <p><b>${days.length}</b> generated ${days.length === 1 ? 'day' : 'days'} recorded on this device, <b>${withChanges.length}</b> with changes by hand.</p>
+      <div class="toolbar"><button data-act="learn-export">Download learning data (.json)</button><button class="danger" data-act="learn-clear">Clear the history</button></div></div>
+    <div class="card" style="max-width:900px"><h3>Patterns <span class="muted">the same change on at least 2 days</span></h3>
+      ${shown.length ? `<table><tr><th>What you change</th><th>How often</th><th></th></tr>${shown.map(row).join('')}</table>` : '<p class="muted">Nothing yet. Patterns appear after a few days of generating and correcting schedules.</p>'}
+      ${hidden.length ? `<details style="margin-top:8px"><summary class="muted" style="cursor:pointer">Ignored (${hidden.length})</summary><table>${hidden.map(row).join('')}</table></details>` : ''}
+      <p class="help" style="margin:8px 0 0">“of … days” counts the generated days where it could have happened (e.g. days that person worked). <span class="tag">often</span> = at least 3 days and at least half of them.</p></div>
+    <div class="card" style="max-width:900px"><h3>Recent changes</h3>
+      ${withChanges.length ? withChanges.slice(-10).reverse().map(d => `<details><summary style="cursor:pointer"><b>${esc(new Date(d.date + 'T12:00:00').toLocaleDateString('en-GB', {weekday: 'short', day: 'numeric', month: 'short', year: 'numeric'}))}</b> <span class="muted">${d.changes.length} change${d.changes.length > 1 ? 's' : ''}, ${d.pax} passengers</span></summary>
+        <ul style="margin:4px 0 8px">${d.changes.map(c => `<li>${esc(learnChangeText(c))}</li>`).join('')}</ul></details>`).join('') : '<p class="muted">No changes recorded yet.</p>'}</div>`;
+}
 
 /* ============ Firebase sync (optional) ============ */
 const FB = {status: 'local', err: '', auth: null, db: null, user: null, unsubCfg: null, unsubDay: null};
