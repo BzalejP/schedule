@@ -206,19 +206,21 @@ dialog .row label{flex:1}
 .pph th{font-size:10.5px}.pph td{font-style:normal}
 .pnote{text-align:center;color:#c00000;font-weight:700;padding:2px;border-top:1px solid #777}.pnote.y{background:#ffc000}
 .ph th,.poh th,.pbk td.sw,.pnote,.pobs-h{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+/* the printed sheet (also used to measure it on screen, so it can be shrunk to one page) */
+#printArea{background:#fff;color:#000}
+#printArea pre{font-size:13px}
+#printArea .gwrap{border:none;padding:0;overflow:visible}
+#printArea .sgrid{width:100%}
+#printArea .sgrid col.c-name{width:8%}#printArea .sgrid col.c-slot{width:1.6%}#printArea .sgrid col.c-num{width:4%}#printArea .sgrid col.c-sig{width:7.2%}
+#printArea .sgrid td.num{font-size:10px}
+#printArea .sgrid td,#printArea .sgrid th{height:15px;font-size:10.5px}
+#printArea .sgrid thead th.slot{height:62px}#printArea .sgrid thead th.slot span{font-size:7.5px}
+#printArea .glegend{margin-top:3px;font-size:10px}
 @media print{
   @page{size:A4 landscape;margin:6mm}
   body{background:#fff;color:#000}
   body>*:not(#printArea){display:none!important}
   #printArea{display:block}
-  #printArea pre{font-size:13px}
-  #printArea .gwrap{border:none;padding:0;overflow:visible}
-  #printArea .sgrid{width:100%}
-  #printArea .sgrid col.c-name{width:8%}#printArea .sgrid col.c-slot{width:1.6%}#printArea .sgrid col.c-num{width:4%}#printArea .sgrid col.c-sig{width:7.2%}
-  #printArea .sgrid td.num{font-size:10px}
-  #printArea .sgrid td,#printArea .sgrid th{height:15px;font-size:10.5px}
-  #printArea .sgrid thead th.slot{height:62px}#printArea .sgrid thead th.slot span{font-size:7.5px}
-  #printArea .glegend{margin-top:3px;font-size:10px}
   .sgrid td,.sgrid th,.glegend i{-webkit-print-color-adjust:exact;print-color-adjust:exact}
   .tl-wrap{border:none;overflow:visible}
   .tl-bar{-webkit-print-color-adjust:exact;print-color-adjust:exact}
@@ -2018,6 +2020,16 @@ function gridHTML(day, need, cover, forPrint) {
 
 // The printout, laid out like the paper schedule: header strip (pax, day, date, port, times), the grid,
 // the colour legend, then opening hours, prebooked numbers and notes.
+// Fill the print sheet and shrink it, if needed, so it always fits on one A4 landscape page
+// (285 × 198 mm inside the margins ≈ 1077 × 748 CSS pixels).
+function preparePrint(date, day) {
+  const el = $('#printArea');
+  el.style.zoom = ''; el.innerHTML = printHTML(date, day);
+  el.style.cssText = 'display:block;position:absolute;left:-30000px;top:0;width:1077px';
+  const h = el.scrollHeight;
+  el.style.cssText = '';
+  if (h > 740) el.style.zoom = (740 / h).toFixed(3), el.style.width = (1077 * h / 740).toFixed(0) + 'px';
+}
 function printHTML(date, day) {
   const sps = cfg().salesPoints, need = computeNeed(date, day, false), cover = computeCover(day, date);
   const dot = t => t ? t.replace(':', '.') : '';
@@ -2511,7 +2523,7 @@ document.addEventListener('click', e => {
     case 'obs-print':
       day.obs = $('#obsText').value.replace(/\s+$/, ''); saveDay(curDate);
       $('#obsDlg').close();
-      $('#printArea').innerHTML = printHTML(curDate, day);
+      preparePrint(curDate, day);
       setTimeout(() => window.print(), 50); return;
     // setup
     case 'sp-add': {
