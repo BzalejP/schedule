@@ -2066,7 +2066,9 @@ function printHTML(date, day) {
   const head = `<table class="ph"><tr><th>PAX:</th><th>CHD / YTH</th><th>DAY</th><th>DATE</th><th>PORT</th><th>TIME</th><td rowspan="2" class="ph-warn">All overtime must be approved by Supervisor or Manager</td></tr>
     <tr><td class="big">${day.pax ? day.pax : ''}</td><td>${esc(day.chd || '')}</td><td>${WDL[wdIndex(date)]}</td><td>${dateTxt}</td><td>${port}</td><td>${times}${times ? ' <small>SHIPTIME</small>' : ''}</td></tr></table>`;
   // opening hours (Placeur follows the buffet, so it isn't listed on its own)
-  const ohSps = [...sps.filter(sp => !sp.hoursFrom), ...INFO().filter(o => spHours(o, date, day).periods.length)]; // Hot Kitchen only when open
+  // Hot Kitchen only when open, placed right before Skansagardur (after Noatun's meals)
+  const ohSps = sps.filter(sp => !sp.hoursFrom), openInfo = INFO().filter(o => spHours(o, date, day).periods.length);
+  { const at = ohSps.findIndex(sp => sp.id === 'skansagardur'); ohSps.splice(at >= 0 ? at : ohSps.length, 0, ...openInfo); }
   const maxP = Math.max(1, ...ohSps.map(sp => spHours(sp, date, day).periods.length));
   // Noatun's meals under its opening hours (times from Setup → Noatun → booking types), only when open then
   const mealRows = (sp, per) => (sp.bookingTypes || []).filter(t => t.key !== 'driver' && t.from && t.to && per.some(p => toSlot(t.from) < endSlot(p.close) && endSlot(t.to) > toSlot(p.open)))
