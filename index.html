@@ -285,7 +285,7 @@ const WDL = ['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sund
 const LS = 'staffsched.state.v1', LSFB = 'staffsched.firebase.v1';
 const COLORS = ['#9DC3E6','#00B050','#7030A0','#FFFF00','#0070C0','#00B0F0','#C55A11','#808080'];
 // Colours from the paper schedule
-const SHEET_COLORS = {laterna: '#9DC3E6', undirhusid: '#00B050', munkastova: '#7030A0', noatun: '#FFFF00', skansagardur: '#0070C0', placeur: '#00B0F0'};
+const SHEET_COLORS = {laterna: '#9DC3E6', undirhusid: '#00B050', munkastova: '#7030A0', noatun: '#FFFF00', skansagardur: '#0070C0', placeur: '#00B0F0', hotkitchen: '#C00000'};
 const BREAK_COLOR = '#FF66CC';
 // Dark or white text, whichever reads better on a colour
 function inkOn(hex) {
@@ -369,6 +369,10 @@ const DEFAULT_POSITIONS = [
   POS('placeur', 'placeur', 'Placeur'),
   POS('munkastova', 'munkastova', 'Munkastova')
 ];
+// Hot Kitchen: opening hours only (not our department). No staff are planned there; it is listed on the
+// printout on days it is open. Starts closed in every season until its hours are entered.
+const HOTKITCHEN_SP = () => ({id: 'hotkitchen', name: 'Hot Kitchen', type: 'info', info: true, color: '#C00000',
+  hours: Object.fromEntries(WD.map(d => [d, CLOSED()])), bookingTypes: []});
 // Placeur is staffed separately, but is open whenever the buffet (Skansagardur) is open.
 const PLACEUR_SP = {id: 'placeur', name: 'Placeur', type: 'role', color: '#db2777', hoursFrom: 'skansagardur',
   hours: {}, baseStaff: 1, prepMin: 0, closeMin: 0, bookingTypes: []};
@@ -442,8 +446,14 @@ const DEFAULT_SEASON_RANGES = [
   {from: '2027-11-21', to: '2027-12-31', season: 'winter'}
 ];
 function loadOpening2026(c) {
+  const old = c.seasons || {};
   c.seasons = {}; c.openingVersion = 3;
-  Object.keys(SEASON_LABELS).forEach(k => c.seasons[k] = {label: SEASON_LABELS[k], hours: clone(OPENING_2026[k] || {})});
+  Object.keys(SEASON_LABELS).forEach(k => {
+    c.seasons[k] = {label: SEASON_LABELS[k], hours: clone(OPENING_2026[k] || {})};
+    // outlets not in OPENING_HOURS_2026 (Hot Kitchen, ones you added) keep the hours you entered
+    [...(c.salesPoints || []), ...(c.infoOutlets || [])].forEach(sp => { if (!(sp.id in c.seasons[k].hours) && !sp.hoursFrom)
+      c.seasons[k].hours[sp.id] = clone(((old[k] || {}).hours || {})[sp.id] || Object.fromEntries(WD.map(d => [d, CLOSED()]))); });
+  });
 }
 
 // Findings from the 2026 summer schedules (weeks 18-37)
@@ -567,6 +577,17 @@ function ensureConfig(c) {
   }));
   if (c.hoursPreset !== NORRONA_PRESET) { applyNorrona(c); changed = true; }
   if (c.colorPreset !== 'sheet1') { c.salesPoints.forEach(sp => { if (SHEET_COLORS[sp.id]) sp.color = SHEET_COLORS[sp.id]; }); c.colorPreset = 'sheet1'; changed = true; }
+  if (!c.hotKitchenInfo) { // Hot Kitchen: opening hours only, shown on the printout, never staffed
+    c.infoOutlets ||= [];
+    const i = c.salesPoints.findIndex(s => s.id === 'hotkitchen'); // earlier version had it as a staffed outlet
+    const old = i >= 0 ? c.salesPoints.splice(i, 1)[0] : null;
+    if (!c.infoOutlets.some(o => o.id === 'hotkitchen')) c.infoOutlets.push({...HOTKITCHEN_SP(), ...(old ? {name: old.name, color: old.color, hours: old.hours} : {})});
+    if (Array.isArray(c.positions)) c.positions = c.positions.filter(p => p.sp !== 'hotkitchen');
+    (c.employees || []).forEach(e => { e.allowed = (e.allowed || []).filter(x => x !== 'hotkitchen'); if (e.headAt === 'hotkitchen') e.headAt = null; });
+    Object.values(c.seasons || {}).forEach(se => { const h = (se.hours ||= {}); if (!h.hotkitchen) h.hotkitchen = Object.fromEntries(WD.map(d => [d, CLOSED()])); });
+    delete c.hotKitchenRule; c.hotKitchenInfo = true; changed = true;
+  }
+  c.infoOutlets ||= [];
   // Placeur may be added after the steps above: 30 min before breakfast/dinner, from opening at lunch
   { const pl = c.salesPoints.find(x => x.id === 'placeur');
     if (pl && !c.placeurTimes) { if (!+pl.prepMin) pl.prepMin = 30; if (!pl.lunchPrep) pl.lunchPrep = {before: 0, after: +pl.closeMin || 0, staff: 1, max: 1}; c.placeurTimes = true; changed = true; } }
@@ -607,7 +628,8 @@ function defaultConfig() {
 /* ============ State ============ */
 let state = {config: defaultConfig(), days: {}};
 try { const s = JSON.parse(localStorage.getItem(LS)); if (s && s.config) state = s; } catch (e) {}
-if (ensureConfig(state.config)) try { localStorage.setItem(LS, JSON.stringify(state)); } catch (e) {}
+if (ensureConfig(state.config) | (() => { let n = 0; Object.values(state.days || {}).forEach(d => { const l = (d.shifts || []).length;
+  d.shifts = (d.shifts || []).filter(x => !(state.config.infoOutlets || []).some(o => o.id === x.sp)); n += l - d.shifts.length; }); return n; })()) try { localStorage.setItem(LS, JSON.stringify(state)); } catch (e) {}
 let curDate = todayStr();
 const ui = {dview: 'grid', brush: null}; // brush: a sales point id, 'erase', or null
 try { ui.dview = localStorage.getItem('staffsched.dview') || 'grid'; } catch (e) {}
@@ -618,7 +640,8 @@ const cfg = () => state.config;
 // it's just a fixed block on the schedule (Setup → Cabins).
 const CABINS = () => ({color: '#FF0000', days: {}, ...(cfg().cabins || {})});
 const HK_SP = () => ({id: 'hk', name: 'Housekeeping', color: CABINS().color, hours: {}, bookingTypes: [], virtual: true});
-const spById = id => id === 'hk' ? HK_SP() : cfg().salesPoints.find(s => s.id === id);
+const spById = id => id === 'hk' ? HK_SP() : cfg().salesPoints.find(s => s.id === id) || (cfg().infoOutlets || []).find(s => s.id === id);
+const INFO = () => cfg().infoOutlets || [];
 // 50/50s are never alone in Laterna Magica: a regular waiter (not a 50/50) must be working there too, not on a break.
 const PAIRED_SP = 'laterna';
 const isFifty = id => !!(empById(id) || {}).fifty;
@@ -1875,7 +1898,7 @@ function renderDay() {
         return `<button class="chip small ${sg ? (on ? 'sign-on' : 'sign-off') : ''}" data-act="sign" data-id="${e.id}" title="Tap: signing off → signing on → neither">${esc(e.name)}${sg ? (on ? ' ⬆ on' : ' ⬇ off') : ''}</button>`; }).join('')}</div>` : ''}</div>`;
 
   const se = seasonFor(curDate), noSail = (SAILING[curDate] || [])[0] === 'no sailing';
-  const hours = `<div class="card"><h3>Opening hours today <span class="muted">${noSail ? 'no sailing: everything closed' : se ? esc(seasonName(se)) : 'standard week'}</span></h3>${sps.filter(sp => !sp.hoursFrom).map(sp => {
+  const hours = `<div class="card"><h3>Opening hours today <span class="muted">${noSail ? 'no sailing: everything closed' : se ? esc(seasonName(se)) : 'standard week'}</span></h3>${[...sps.filter(sp => !sp.hoursFrom), ...INFO()].map(sp => {
     const h = spHours(sp, curDate, day), ov = !!day.hours[sp.id];
     return `<div class="hblock"><div class="hrow"><span class="dot" style="background:${sp.color}"></span><span class="hname">${esc(sp.name)}</span>
       ${ov ? `<span class="mini">changed today</span><button class="link" data-act="hours-reset" data-id="${sp.id}" title="Back to standard hours">reset</button>` : ''}</div>
@@ -2043,11 +2066,12 @@ function printHTML(date, day) {
   const head = `<table class="ph"><tr><th>PAX:</th><th>CHD / YTH</th><th>DAY</th><th>DATE</th><th>PORT</th><th>TIME</th><td rowspan="2" class="ph-warn">All overtime must be approved by Supervisor or Manager</td></tr>
     <tr><td class="big">${day.pax ? day.pax : ''}</td><td>${esc(day.chd || '')}</td><td>${WDL[wdIndex(date)]}</td><td>${dateTxt}</td><td>${port}</td><td>${times}${times ? ' <small>SHIPTIME</small>' : ''}</td></tr></table>`;
   // opening hours (Placeur follows the buffet, so it isn't listed on its own)
-  const maxP = Math.max(1, ...sps.filter(sp => !sp.hoursFrom).map(sp => spHours(sp, date, day).periods.length));
+  const ohSps = [...sps.filter(sp => !sp.hoursFrom), ...INFO().filter(o => spHours(o, date, day).periods.length)]; // Hot Kitchen only when open
+  const maxP = Math.max(1, ...ohSps.map(sp => spHours(sp, date, day).periods.length));
   // Noatun's meals under its opening hours (times from Setup → Noatun → booking types), only when open then
   const mealRows = (sp, per) => (sp.bookingTypes || []).filter(t => t.key !== 'driver' && t.from && t.to && per.some(p => toSlot(t.from) < endSlot(p.close) && endSlot(t.to) > toSlot(p.open)))
     .map(t => `<tr class="meal"><th style="background:${sp.color};color:${txt(sp.color)}">${esc(t.label)}</th><td>${dot(t.from)}</td><td>-</td><td>${dot(t.to)}</td>${'<td></td><td></td><td></td>'.repeat(maxP - 1)}</tr>`).join('');
-  const ohRows = sps.filter(sp => !sp.hoursFrom).map(sp => { const per = spHours(sp, date, day).periods;
+  const ohRows = ohSps.map(sp => { const per = spHours(sp, date, day).periods;
     return `<tr><th style="background:${sp.color};color:${txt(sp.color)}">${esc(sp.name)}</th>${per.length ? per.map(p => `<td>${dot(p.open)}</td><td>-</td><td>${dot(p.close)}</td>`).join('') : '<td colspan="3" class="closed">Closed</td>'}${'<td></td><td></td><td></td>'.repeat(Math.max(0, maxP - Math.max(1, per.length)))}</tr>${sp.id === 'noatun' ? mealRows(sp, per) : ''}`; }).join('');
   // prebooked numbers
   const bkRows = sps.filter(sp => (sp.bookingTypes || []).length).map(sp => sp.bookingTypes.map((t, i) => {
@@ -2300,7 +2324,18 @@ function renderSetup() {
     </div>
     <div class="seg" style="margin:0 0 10px">${Object.keys(cfg().seasons || {}).map(k => `<button data-act="hours-season" data-v="${k}" class="${hs === k ? 'on' : ''}">${esc(cfg().seasons[k].label)}</button>`).join('')}<button data-act="hours-season" data-v="" class="${hs ? '' : 'on'}">Outside the seasons</button></div>
     <span class="muted" style="font-size:12.5px;margin-left:8px">Editing opening hours for: <b>${hs ? esc(seasonName(hs)) : 'days outside the seasons'}</b></span>
-    <div class="setup-grid">${spCards}</div>
+    <div class="setup-grid">${spCards}${INFO().map(sp => `<div class="card">
+    <div class="sp-top">
+      <input type="color" value="${sp.color}" data-ch="sp" data-id="${sp.id}" data-f="color" title="Colour">
+      <input type="text" value="${esc(sp.name)}" data-ch="sp" data-id="${sp.id}" data-f="name">
+    </div>
+    <p class="help">Opening hours only: shown on the printout on the days it is open. No staff are planned here.</p>
+    <table><tr><th>Day</th><th>Opening periods <span class="muted">${hs ? esc(seasonName(hs)) : 'outside the seasons'}</span></th></tr>
+    ${WD.map((d, i) => `<tr><td style="vertical-align:top;padding-top:8px">${WDL[i].slice(0, 3)}</td>
+      <td>${periodsEditor(hs ? normHours(((cfg().seasons[hs].hours || {})[sp.id] || {})[d]) : normHours(sp.hours[d]), `data-scope="sp" data-id="${sp.id}" data-d="${d}" data-season="${hs || ''}"`)}</td></tr>`).join('')}
+    </table>
+    <button class="link" data-act="sp-copyhours" data-id="${sp.id}" data-season="${hs || ''}">Copy Monday's hours to every day</button>
+  </div>`).join('')}</div>
     <div class="addrow" style="margin-top:4px;max-width:420px"><input id="newSp" type="text" placeholder="New sales point name"><button data-act="sp-add">Add sales point</button></div>`;
 }
 
